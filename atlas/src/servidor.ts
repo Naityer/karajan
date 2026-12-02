@@ -161,6 +161,7 @@ export async function registrar(app: AppMinima, ctx: Contexto): Promise<void> {
   // La aplicación centraliza la guarda al aplicar cambios.
   app.get('/skills/rotacion', () => aplicacion.consultarRotacion());
   app.post('/skills/rotar', (req) => aplicacion.rotar(req));
+  app.post('/skills/preparar', (req) => aplicacion.prepararSkills(req));
 
   app.post('/feedback/revisiones', (req) => aplicacion.guardarRevisiones(req.body));
 

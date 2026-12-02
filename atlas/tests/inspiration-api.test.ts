@@ -123,6 +123,16 @@ describe('API de Inspiration (solo lectura)', () => {
     assert.equal((await llamar('PUT /especialistas/config', { body: { activo: 'si' } })).status, 422);
   });
 
+  it('POST /skills/preparar devuelve las preparadas y las no disponibles con su motivo, sin fallar (xdlv)', async () => {
+    const llamar = await montar('d', join(dir, 'd', 'no-existe.db'));
+    assert.equal((await llamar('POST /skills/preparar', { body: { nombres: ['x'], proveedor: 'gemini' } })).status, 422);
+    const r = await llamar('POST /skills/preparar', { body: { nombres: ['no-existe-xdlv-1', '../fuera', 'no-existe-xdlv-1'], proveedor: 'codex' } });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body['preparadas'], []);
+    assert.deepEqual((r.body['noDisponibles'] as { nombre: string }[]).map((x) => x.nombre), ['no-existe-xdlv-1']);
+    assert.match((r.body['noDisponibles'] as { motivo: string }[])[0]!.motivo, /almac[eé]n/);
+  });
+
   it('las altas y el recomendador siguen siendo del Karajan nativo: 501', async () => {
     mkdirSync(join(dir, 'c'), { recursive: true });
     crearDb(join(dir, 'c', 'resources.db'));

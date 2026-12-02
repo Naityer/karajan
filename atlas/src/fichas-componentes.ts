@@ -240,10 +240,10 @@ export const FICHAS: Record<string, FichaComponente> = {
       entradas: ['Texto del prompt', 'Skills del equipo: carpetas con SKILL.md instaladas (~/.claude, ~/.codex, ~/.agents) o en el almacén del rotador (nombre y descripción)'],
       pasos: [
         'Descubre las skills y lee su descripción de la cabecera de SKILL.md (skills-seleccion.ts · descubrirSkills)',
-        'Si el prompt nombra la skill, 100 puntos; si no, suma alias (35 + 2 por alias, tope 10), 11 por palabra del nombre y 2 por palabra de la descripción (skills-seleccion.ts · puntuarSkills)',
+        'Si el prompt nombra la skill, 100 puntos (una de nombre genérico, como «atlas», solo si se cita como skill); si no, suma alias (35 + 2 por alias, tope 10), 11 por palabra del nombre y 2 por palabra de la descripción, ×1,5 si es rara en la biblioteca y ×0,5 si es común; las palabras genéricas (atlas, servidor, proyecto…) no suman (skills-seleccion.ts · puntuarSkills)',
         'Descarta las que no llegan al umbral (15 puntos) y las source-command-* sin alias (skills-seleccion.ts · puntuarSkills)',
         'Ordena: repo-analyzer primero, security-review al final, el resto por posición en el prompt y puntos (skills-seleccion.ts · puntuarSkills)',
-        'Se queda con las tres primeras (skills-seleccion.ts · seleccionarSkills)',
+        'Se queda con las tres de más puntos y las devuelve en ese orden de uso (skills-seleccion.ts · seleccionarSkills)',
       ],
       salidas: ['Lista de nombres de skill (con sus puntos si se pide el detalle)'],
     },

@@ -134,6 +134,27 @@ export function crearAplicacion(runtime: ReturnType<typeof crearRuntime>) {
       const composicion = componerSkills(manuales, sugerencias, e.skills);
       return { especialista: e, ...composicion, skills_sugeridas: sugerencias };
     },
+    /**
+     * Rotación por tarea (Atlas dev, antes de lanzar): deja instaladas para el proveedor las skills que pide la tarea, reponiéndolas desde
+     * el almacén. No falla por una skill que falte: la devuelve en `noDisponibles` con su motivo y la tarea sigue con las demás.
+     */
+    prepararSkills: async (req: PeticionMutacion & { body: unknown }) => {
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      const p = b['proveedor'] === 'claude' ? 'claude-cli' : b['proveedor'];
+      const destino = typeof p === 'string' ? destinoDe(p) : null;
+      if (!destino) throw falla(422, 'proveedor debe ser claude o codex');
+      const nombres = [...new Set((Array.isArray(b['nombres']) ? b['nombres'] : []).filter((x): x is string => typeof x === 'string' && /^[a-z0-9][a-z0-9._-]{0,99}$/i.test(x)))].slice(0, 50);
+      await runtime.guardian.exigir(req, 'POST /skills/preparar');
+      const preparadas: string[] = [], noDisponibles: { nombre: string; motivo: string }[] = [];
+      for (const nombre of nombres) {
+        try {
+          const r = rotador.asegurar(nombre, destino);
+          if (r.disponible) preparadas.push(nombre); else noDisponibles.push({ nombre, motivo: r.motivo });
+        } catch (e) { noDisponibles.push({ nombre, motivo: String((e as Error).message ?? e).slice(0, 200) }); }
+      }
+      if (nombres.length) inventario.invalidar();
+      return { destino, preparadas, noDisponibles };
+    },
     rotar: (req: PeticionMutacion & { body: unknown }) => {
       const aplicar = (req.body as { aplicar?: unknown } | null)?.aplicar === true;
       const operacion = () => { const plan = rotador.plan(); const resultado = aplicar ? rotador.aplicar(plan) : plan; if (aplicar) inventario.invalidar(); return { aplicado: aplicar, ...resultado }; };

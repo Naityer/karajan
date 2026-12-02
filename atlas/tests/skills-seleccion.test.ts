@@ -44,6 +44,34 @@ it('ordena el análisis del repositorio antes del cambio y la seguridad al final
     ['repo-analyzer', 'frontend-builder', 'security-review']);
 });
 
+it('elige por la tarea entre toda la biblioteca: el nombre del proyecto no arrastra skills (xdlv)', () => {
+  const cat = ([
+    ['atlas', 'Gestiona atlas-vault, el sistema de conocimiento de los proyectos del Workspace'],
+    ['atlas-docs', 'Documenta un repositorio del Workspace como un único PDF'],
+    ['vigilante-servidor', 'Vigilante del servidor doméstico: recursos, hardening, particiones'],
+    ['frontend-builder', 'Construye interfaces, componentes, layouts, formularios, tablas y dashboards'],
+    ['backend-builder', 'Disena APIs, endpoints, servicios, workers, autenticacion y bases de datos'],
+    ['security-review', 'Revisa secretos, permisos, datos personales y acciones irreversibles'],
+    ['aegis-secops', 'Seguridad aplicada: revisar código, secretos filtrados, vulnerabilidades'],
+    ['doc-coauthoring', 'Guide users through writing documentation, proposals and technical specs'],
+    ['promptfoo', 'Testing de prompts, evals y comparación de modelos'],
+  ] as const).map(([name, description]) => ({ name, description, instaladaEn: ['claude'], enAlmacen: [] }));
+  const ui = seleccionarSkills('[parte: web] Paleta de colores de Partes. Ampliar los colores del diálogo Nueva parte en la interfaz de Atlas dev', cat);
+  const srv = seleccionarSkills('Nuevo endpoint de autenticación en el servidor de Atlas dev', cat);
+  const seg = seleccionarSkills('Auditoría de seguridad: revisar permisos y secretos de las rutas del servidor de Atlas dev', cat);
+  const docs = seleccionarSkills('Redactar la documentación del flujo de Revisión de Atlas dev', cat);
+  const agentes = seleccionarSkills('Evaluar los prompts de los agentes con evals', cat);
+  assert.ok(ui.includes('frontend-builder'), ui.join());
+  assert.ok(srv.includes('backend-builder'), srv.join());
+  assert.ok(seg.includes('security-review') && seg.includes('aegis-secops'), seg.join());
+  assert.ok(docs.includes('doc-coauthoring'), docs.join());
+  assert.deepEqual(agentes, ['promptfoo']);
+  for (const l of [ui, srv, seg, docs, agentes]) { assert.ok(!l.includes('atlas'), l.join()); assert.ok(!l.includes('vigilante-servidor'), l.join()); }
+  // Citada como skill, una de nombre genérico sí cuenta.
+  assert.ok(seleccionarSkills('Actualiza el baúl con la skill atlas', cat).includes('atlas'));
+  assert.ok(seleccionarSkills('Genera el PDF con /atlas-docs', cat).includes('atlas-docs'));
+});
+
 it('una revisión humana confirma uso sin atribuirlo a un agente', () => {
   const fecha = new Date().toISOString();
   const tarea = { task_id: 't1', status: 'completed', classification: { intent: 'test', created_at: fecha, recommended_skills: ['pdf'] },
