@@ -354,8 +354,10 @@ describe('decidir', () => {
     assert.ok(sim.decisiones.length >= 1);
     for (const raro of [{}, { uso: {} }, { agentes: {} }, { equipos: [] }, { tareas: [] }]) assert.doesNotThrow(() => decidir(entrada(raro), CONFIG_BASE, null));
   });
+  // Estos tests fijan la reserva personal de 12 % (la de por defecto ahora es 0): techo ≈ 83 % con el uso a mitad de semana.
+  const CON_RESERVA = cfgCon({ reserva: { fijaPct: 12 } });
   it('bloqueo total hasta el reinicio si el uso llega al techo', () => {
-    const r = decidir(entrada({ uso: { claude: uso(88), codex: uso(90) }, tareas: [tarea('a'), tarea('b')] }), CONFIG_BASE, null);
+    const r = decidir(entrada({ uso: { claude: uso(88), codex: uso(90) }, tareas: [tarea('a'), tarea('b')] }), CON_RESERVA, null);
     assert.deepEqual(r.decisiones, []);
     assert.equal(r.resumen.modo, 'bloqueado');
     assert.ok(r.diferidas.every((d) => d.hasta === REINICIO), 'esperan al reinicio');
@@ -366,38 +368,46 @@ describe('decidir', () => {
     const grande = tarea('grande', { prioridad: 'alta', clasificacion: { nivel_tarea: 'level_5_critical', dominio: 'security' } });
     const pequena = tarea('pequena', { clasificacion: { nivel_tarea: 'level_1_simple', dominio: 'documents' } });
     const e = entrada({ tareas: [grande, pequena], uso: { claude: uso(80), codex: uso(0, 0) }, agentes: { claude: { disponible: true, enCurso: 0 }, codex: { disponible: false, enCurso: 0 } } });
-    const con = decidir(e, CONFIG_BASE, null);
+    const con = decidir(e, CON_RESERVA, null);
     assert.deepEqual(con.decisiones.map((d) => d.tarea), ['pequena']);
     assert.match(con.diferidas.find((d) => d.tarea === 'grande')!.motivo, /no cabe/);
-    const sin = decidir(e, cfgCon({ cola: { backfill: false } }), null);
+    const sin = decidir(e, cfgCon({ cola: { backfill: false }, reserva: { fijaPct: 12 } }), null);
     assert.deepEqual(sin.decisiones, []);
     assert.match(sin.diferidas.find((d) => d.tarea === 'pequena')!.motivo, /cola estricta/);
   });
   it('lo comprometido en vuelo cuenta: el lease de una tarea ya decidida resta presupuesto y su decisión es estable', () => {
     const e1 = entrada({ tareas: [tarea('a', { agente: 'claude' })], uso: { claude: uso(81), codex: uso(0) } });
-    const r1 = decidir(e1, CONFIG_BASE, null);
+    const r1 = decidir(e1, CON_RESERVA, null);
     assert.equal(r1.decisiones.length, 1);
     const comprometido = r1.estado.leases['a']!.costePct;
     assert.ok(r1.agentes['claude']!.comprometidoPct === comprometido && comprometido > 0);
     // Misma tarea de nuevo (el host aún no la lanzó): misma decisión, sin contarla dos veces.
-    const r2 = decidir(entrada({ ahora: AHORA + MIN, tareas: [tarea('a', { agente: 'claude' })], uso: { claude: uso(81), codex: uso(0) } }), CONFIG_BASE, r1.estado);
+    const r2 = decidir(entrada({ ahora: AHORA + MIN, tareas: [tarea('a', { agente: 'claude' })], uso: { claude: uso(81), codex: uso(0) } }), CON_RESERVA, r1.estado);
     assert.equal(r2.decisiones.length, 1);
     assert.equal(r2.decisiones[0]!.motivo, r1.decisiones[0]!.motivo);
     assert.equal(Object.keys(r2.estado.leases).length, 1);
     // Otra tarea fijada a Claude: no cabe porque la primera ya ocupa el presupuesto restante.
-    const r3 = decidir(entrada({ tareas: [tarea('b', { agente: 'claude' })], uso: { claude: uso(81), codex: uso(0) } }), cfgCon({ concurrencia: { porAgente: { claude: 3 } } }), r1.estado);
+    const r3 = decidir(entrada({ tareas: [tarea('b', { agente: 'claude' })], uso: { claude: uso(81), codex: uso(0) } }), cfgCon({ concurrencia: { porAgente: { claude: 3 } }, reserva: { fijaPct: 12 } }), r1.estado);
     assert.deepEqual(r3.decisiones, []);
     assert.match(r3.diferidas[0]!.motivo, /no cabe|guarda/);
     // Los leases caducan solos.
     const r4 = decidir(entrada({ ahora: AHORA + 3 * HORA, tareas: [], leido: new Date(AHORA + 3 * HORA).toISOString(), uso: { claude: uso(81, 5, { reinicio: new Date(REINICIO).toISOString() }), codex: uso(0) } }), CONFIG_BASE, r1.estado);
     assert.deepEqual(r4.estado.leases, {});
   });
-  it('ventana de 5 h: si la tarea no cabe en el tope se espera al reinicio de la ventana', () => {
-    const e = entrada({ tareas: [tarea('a', { agente: 'claude' })], uso: { claude: uso(20, 88), codex: uso(20, 5) } });
+  it('ventana de 5 h: solo tiene tope cuando el semanal llega a su objetivo; el día de renovación se libera', () => {
+    // Antes de que el semanal llegue al 90 % la ventana de 5 h puede llegar al 100 %.
+    const libre = decidir(entrada({ tareas: [tarea('a', { agente: 'claude' })], uso: { claude: uso(20, 99), codex: uso(20, 5) } }), CONFIG_BASE, null);
+    assert.equal(libre.decisiones.length, 1, 'sin semanal en objetivo, la ventana de 5 h no tiene tope');
+    // Con el semanal en su objetivo (90 %) la ventana de 5 h bloquea al llegar al 90 % hasta su reinicio.
+    const e = entrada({ tareas: [tarea('a', { agente: 'claude' })], uso: { claude: uso(90, 88), codex: uso(20, 5) } });
     const r = decidir(e, CONFIG_BASE, null);
     assert.deepEqual(r.decisiones, []);
     assert.equal(r.diferidas[0]!.hasta, AHORA + 3 * HORA);
     assert.match(r.diferidas[0]!.motivo, /5 h/);
+    // El último día antes de la renovación se libera todo: la ventana de 5 h ya no tiene tope y el semanal usa la parte reservada.
+    const ultimoDia = new Date(AHORA + 12 * HORA).toISOString();
+    const liberado = decidir(entrada({ tareas: [tarea('a', { agente: 'claude' })], uso: { claude: uso(95, 99, { reinicio: ultimoDia }), codex: uso(20, 5) } }), CONFIG_BASE, null);
+    assert.equal(liberado.decisiones.length, 1, 'el día de renovación no hay tope de 5 h ni margen semanal');
     const holgada = decidir(entrada({ tareas: [tarea('a', { agente: 'claude' })], uso: { claude: uso(20, 40), codex: uso(20, 5) } }), CONFIG_BASE, null);
     assert.equal(holgada.decisiones.length, 1);
     // sin % semanal (Claude suele darlo nulo) rige solo la ventana de 5 h y no se pacea
@@ -414,15 +424,13 @@ describe('decidir', () => {
     assert.equal(r.diferidas[0]!.hasta, Date.UTC(2026, 10, 5, 6, 0));
     assert.equal(decidir(entrada(), cfg, null).decisiones.length > 0, true, 'a mediodía sí');
   });
-  it('un retraso largo no se promete: si el ritmo pide esperar más del máximo, se difiere', () => {
-    // Cubo de 1 punto y espera máxima de 20 min: la segunda tarea tendría que esperar casi una hora.
+  it('ir por detrás de la línea nunca retrasa: el cubo de fichas ya no frena las ráfagas', () => {
+    // Antes el cubo retenía la segunda tarea (espera de ~1 h) aunque la cuota estuviera holgada. Ahora ambas salen ya.
     const cfg = cfgCon({ concurrencia: { porAgente: { claude: 5, codex: 0 }, porEquipo: 5 }, pacing: { maxRafagaPct: 1, retrasoMaxMin: 20 } });
     const r = decidir(entrada({ tareas: [tarea('a', { agente: 'claude' }), tarea('b', { agente: 'claude' })], uso: { claude: uso(10), codex: uso(10) } }), cfg, null);
-    assert.deepEqual(r.decisiones.map((d) => d.tarea), ['a']);
-    assert.equal(r.diferidas[0]!.tarea, 'b');
-    assert.match(r.diferidas[0]!.motivo, /ritmo: toca esperar/);
-    assert.ok(r.diferidas[0]!.hasta! > AHORA + 20 * MIN);
-    assert.ok(r.estado.buckets['claude']!.nivel < 1, 'solo la tarea decidida gasta fichas');
+    assert.deepEqual(r.decisiones.map((d) => d.tarea), ['a', 'b']);
+    assert.ok(r.decisiones.every((d) => d.lanzarEn === null));
+    assert.deepEqual(r.diferidas, []);
   });
   it('en modo frenado la decisión sale con lanzarEn en el futuro; por debajo de la línea sale ya (null)', () => {
     const cfg = cfgCon({ pacing: { bandaMuertaPct: 0, histeresisCiclos: 1, retrasoMaxMin: 600 } });

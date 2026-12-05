@@ -103,14 +103,16 @@ export function crearAplicacionDosificador(datos: string, mutar: ReturnType<type
   };
 
   const consultarConfig = () => ({ config: configDos(), fichero: rutaDosCfg });
+  /**
+   * La configuración del dosificador la cambia Atlas dev a demanda: no pasa por el guardián de producción (que pediría una tarea aceptada
+   * para cualquier mutación). Karajan solo la valida y la guarda; la decisión de cada pasada no cambia.
+   */
   const cambiarConfig = async (req: PeticionMutacion & { body: unknown }) => {
-    return mutar(req, 'PUT /dosificador/config', () => {
-      const b = req.body;
-      if (!b || typeof b !== 'object' || Array.isArray(b)) throw falla(422, 'config: un objeto con los campos a cambiar');
-      const { tarea: _tarea, ...resto } = b as Record<string, unknown>;
-      const parcial = resto['config'] && typeof resto['config'] === 'object' ? resto['config'] : resto;
-      return { config: guardarConfigDos(rutaDosCfg, parcial), fichero: rutaDosCfg };
-    });
+    const b = req.body;
+    if (!b || typeof b !== 'object' || Array.isArray(b)) throw falla(422, 'config: un objeto con los campos a cambiar');
+    const { tarea: _tarea, ...resto } = b as Record<string, unknown>;
+    const parcial = resto['config'] && typeof resto['config'] === 'object' ? resto['config'] : resto;
+    return { config: guardarConfigDos(rutaDosCfg, parcial), fichero: rutaDosCfg };
   };
 
   /** Simula semanas sintéticas con la configuración viva (solo lectura; hasta 12 semanas para no bloquear el proceso). */

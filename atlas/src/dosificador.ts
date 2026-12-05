@@ -267,8 +267,9 @@ export interface Pacing {
  * Línea ideal y controlador P de una ventana. `lineaPct` = (límite − margen)·f, con f la fracción de horas útiles ya transcurridas;
  * `errorPct` = uso − línea (positivo: vamos por delante); `retrasoMin` = clamp(kp·error/tasaIdeal, 0, retrasoMax).
  */
-export function pacing(cfg: ConfigDosificador, v: VentanaCfg, o: { usadoPct: number; reinicio: number | null; ahora: number; reservaPct: number; comprometidoPct?: number; topePct?: number | null }): Pacing {
-  const margen = Math.min(cfg.margenSeguridadPct, v.limitePct - 0.1);
+export function pacing(cfg: ConfigDosificador, v: VentanaCfg, o: { usadoPct: number; reinicio: number | null; ahora: number; reservaPct: number; comprometidoPct?: number; topePct?: number | null; sinMargen?: boolean }): Pacing {
+  // El último día antes de la renovación (`sinMargen`) se libera el margen: se puede consumir lo reservado.
+  const margen = o.sinMargen ? 0 : Math.min(cfg.margenSeguridadPct, v.limitePct - 0.1);
   // El tope del agente es un techo duro: nunca se pasa, aunque el margen y la reserva dejaran más.
   const techo = Math.min(Math.max(0, v.limitePct - margen - o.reservaPct), o.topePct ?? Infinity);
   const presupuesto = Math.max(0, techo - o.usadoPct - (o.comprometidoPct ?? 0));
@@ -317,6 +318,8 @@ interface Prep {
   agente: string; datos: EstadoDato; sem: VentanaCfg; ses: VentanaCfg | null;
   U: number | null; Us: number | null; R: number | null; Rs: number | null; sinFecha: boolean;
   reserva: number; pac: Pacing | null; modo: Modo; tasa: number | null; capacidad: number; escala: number; topeSesion: number | null;
+  /** Último día antes de la renovación semanal: se libera el margen y la ventana de 5 h deja de tener tope. */
+  diaRenov: boolean;
 }
 
 function reinicioDe(v: VentanaCfg, observado: number | null, ahora: number): { reinicio: number | null; pasado: boolean } {
@@ -345,7 +348,12 @@ function preparar(a: string, entrada: EntradaDosificador, cfg: ConfigDosificador
   const R = r.reinicio, durSem = sem.duracionMin * MIN;
   const frac = R !== null ? clamp((R - ahora) / durSem, 0, 1) : 1;
   const reserva = U === null ? 0 : Math.min(reservaPersonal(cfg, est.personal[a], frac, R !== null ? (R - ahora) / DIA : durSem / DIA), Math.max(0, sem.limitePct - cfg.margenSeguridadPct));
-  const pac = U === null ? null : pacing(cfg, sem, { usadoPct: U, reinicio: R, ahora, reservaPct: reserva, comprometidoPct: inflight, topePct: cfg.planes[a]!.topePct ?? null });
+  // Reglas de la ventana semanal y la de 5 h: primero el semanal va hacia su objetivo (margen) al renovar. La ventana de 5 h solo tiene
+  // tope cuando el semanal ya llegó a su objetivo, y el último día antes de renovar se libera todo (margen y tope de 5 h).
+  const diaRenov = R !== null && R - ahora <= DIA;
+  // Sin dato semanal no se sabe si se llegó al objetivo: el tope de 5 h sigue vigente (fail-closed).
+  const semanalEnObjetivo = U === null || U >= sem.limitePct - cfg.margenSeguridadPct;
+  const pac = U === null ? null : pacing(cfg, sem, { usadoPct: U, reinicio: R, ahora, reservaPct: diaRenov ? 0 : reserva, comprometidoPct: inflight, topePct: cfg.planes[a]!.topePct ?? null, sinMargen: diaRenov });
   // Ritmo al que se repone el presupuesto: lo que queda, repartido en las horas útiles hasta el reinicio (o la ventana entera sin fecha).
   let tasa: number | null = null;
   if (pac) {
@@ -354,7 +362,9 @@ function preparar(a: string, entrada: EntradaDosificador, cfg: ConfigDosificador
   }
   return {
     agente: a, datos, sem, ses, U, Us, R, Rs: rs.reinicio, sinFecha: R === null, reserva, pac, modo: est.modos[a]?.modo ?? 'normal', tasa,
-    capacidad: cfg.pacing.maxRafagaPct, escala: ses?.escalaCoste ?? 1, topeSesion: ses ? ses.limitePct - cfg.margen5hPct : null,
+    capacidad: cfg.pacing.maxRafagaPct, escala: ses?.escalaCoste ?? 1,
+    topeSesion: ses ? (diaRenov ? null : semanalEnObjetivo ? ses.limitePct - cfg.margen5hPct : null) : null,
+    diaRenov,
   };
 }
 
@@ -476,27 +486,20 @@ export function decidir(entrada: EntradaDosificador, cfg: ConfigDosificador = CO
     if (!cfg.cola.backfill && sinCabida[a]) return no('cola estricta: la tarea anterior no cabe y no se salta');
     const libre = p.pac.techoPct - p.U - infl;
     // La guarda: aunque la tarea cueste lo peor que cabe esperar, la ventana no se come el margen de seguridad.
-    const guarda = p.sem.limitePct - cfg.margenSeguridadPct;
+    const guarda = p.sem.limitePct - (p.diaRenov ? 0 : cfg.margenSeguridadPct);
     if (p.U + infl + e.pGuarda + p.reserva > guarda && c <= libre) { sinCabida[a] = true; return no(`guarda: en el peor caso (${pct1(e.pGuarda)} %) pasaría de ${pct1(guarda)} %`); }
     if (c > libre) { sinCabida[a] = true; return no(`no cabe: p80 ${pct1(c)} % > presupuesto libre ${pct1(Math.max(0, libre))} % (techo ${pct1(p.pac.techoPct)} %, uso ${pct1(p.U)} %, en vuelo ${pct1(infl)} %)`); }
-    // ritmo: controlador P (solo en modo frenado) y cubo de fichas
-    let esperaMs = 0, fichas = 0;
+    // ritmo: solo se retrasa cuando se va por delante de la línea ideal (controlador P en modo frenado). Ir por detrás nunca retrasa;
+    // el cubo de fichas ya no limita el ritmo (antes retenía tareas aunque la cuota estuviera holgada).
+    let esperaMs = 0;
     if (cfg.pacing.modo === 'lineal_p') {
-      const retrasoP = p.modo === 'frenado' ? p.pac.retrasoMin * MIN : 0;
-      const gasto = Math.min(e.media, p.capacidad), nivel = est.buckets[a]!.nivel - gasto;
-      let esperaCubo = 0;
-      if (nivel < 0) {
-        if (!p.tasa || p.tasa <= 0) return no('sin presupuesto por unidad de tiempo');
-        esperaCubo = (-nivel / p.tasa) * HORA;
-      }
-      esperaMs = Math.max(retrasoP, esperaCubo);
-      fichas = gasto;
+      esperaMs = p.modo === 'frenado' ? p.pac.retrasoMin * MIN : 0;
       if (esperaMs > cfg.pacing.retrasoMaxMin * MIN) return no(`ritmo: toca esperar ${Math.round(esperaMs / MIN)} min (máximo ${cfg.pacing.retrasoMaxMin} min)`, ahora + Math.round(esperaMs));
       motivo += p.modo === 'frenado' ? `; frenado: ${pct1(p.pac.errorPct ?? 0)} % por delante de la línea` : `; por ${p.pac.errorPct !== null && p.pac.errorPct < 0 ? 'detrás de' : 'sobre'} la línea`;
     }
     let lanzar: number | null = null;
     if (esperaMs > 0) lanzar = proximoPermitido(cfg.horario, ahora + Math.round(esperaMs));
-    return { ok: true, eq, clase: claseDeTarea(t, a), costePct: c, peor: e.pGuarda, lanzarEn: lanzar, motivo: lanzar ? `${motivo}; en ${Math.max(1, Math.round((lanzar - ahora) / MIN))} min` : motivo, fichas };
+    return { ok: true, eq, clase: claseDeTarea(t, a), costePct: c, peor: e.pGuarda, lanzarEn: lanzar, motivo: lanzar ? `${motivo}; en ${Math.max(1, Math.round((lanzar - ahora) / MIN))} min` : motivo, fichas: 0 };
   };
 
   const fijar = (t: TareaEntrada, a: string, r: Bien) => {

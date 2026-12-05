@@ -155,15 +155,17 @@ describe('API del dosificador', () => {
     await llamar('PUT /dosificador/config', { body: { margenSeguridadPct: 10 } });
   });
 
-  it('en producción, PUT /dosificador/config exige tarea aceptada (423) y no cambia nada', async () => {
+  it('en producción, PUT /dosificador/config se guarda sin tarea aceptada (lo cambia Atlas dev a demanda)', async () => {
     writeFileSync(join(datos, 'modo.json'), '{"modo":"produccion"}\n');
-    const antes = readFileSync(join(datos, 'dosificador.json'), 'utf8');
-    const r = await llamar('PUT /dosificador/config', { body: { margenSeguridadPct: 30 } });
-    assert.equal(r.status, 423);
-    assert.equal(readFileSync(join(datos, 'dosificador.json'), 'utf8'), antes);
-    // decidir y observar siguen libres: solo deciden y aprenden
-    assert.equal((await llamar('POST /dosificador/decidir', { body: { ...entrada(), simulacro: true } })).status, 200);
-    writeFileSync(join(datos, 'modo.json'), '{"modo":"desarrollo"}\n');
+    try {
+      const r = await llamar('PUT /dosificador/config', { body: { margenSeguridadPct: 30 } });
+      assert.equal(r.status, 200);
+      assert.equal(JSON.parse(readFileSync(join(datos, 'dosificador.json'), 'utf8')).margenSeguridadPct, 30);
+      assert.equal((await llamar('POST /dosificador/decidir', { body: { ...entrada(), simulacro: true } })).status, 200);
+    } finally {
+      writeFileSync(join(datos, 'modo.json'), '{"modo":"desarrollo"}\n');
+      await llamar('PUT /dosificador/config', { body: { margenSeguridadPct: 10 } });
+    }
   });
 
   it('simular corre semanas sintéticas con la configuración viva y acota los parámetros', async () => {

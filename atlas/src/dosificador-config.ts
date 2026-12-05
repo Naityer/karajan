@@ -90,7 +90,7 @@ export const CONFIG_BASE: ConfigDosificador = {
   planes: { claude: PLAN_CLAUDE, codex: PLAN_CODEX },
   margenSeguridadPct: 10,
   margen5hPct: 10,
-  reserva: { modo: 'fijo', fijaPct: 12, percentil: 0.8, minimoPctDia: 0.5, alfa: 0.2 },
+  reserva: { modo: 'fijo', fijaPct: 0, percentil: 0.8, minimoPctDia: 0.5, alfa: 0.2 },
   horario: { zona: 'Europe/Madrid', silencio: null, trabajo: null },
   pacing: { modo: 'lineal_p', kp: 1, bandaMuertaPct: 3, retrasoMaxMin: 360, maxRafagaPct: 8, histeresisCiclos: 3 },
   cola: { prioridadDefecto: 'normal', agingPorHora: 5, backfill: true },

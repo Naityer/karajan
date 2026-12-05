@@ -54,8 +54,9 @@ describe('operaciones reutilizables de aplicación', () => {
       assert.deepEqual(app.tomarDecision(null), { error: 'el cuerpo debe ser un objeto' });
       assert.ok('error' in app.observar({ agente: 'desconocido' }));
       assert.ok('error' in app.relevo(null));
-      await assert.rejects(() => app.cambiarConfig({ body: { margenSeguridadPct: 30 } }), { status: 423 });
-      assert.equal(existsSync(join(dir, 'dosificador.json')), false);
+      // La configuración del dosificador la cambia Atlas dev a demanda: no pasa por el guardián (el mock de 423 no la afecta).
+      const r = await app.cambiarConfig({ body: { margenSeguridadPct: 30 } });
+      assert.equal(r.config.margenSeguridadPct, 30);
       assert.equal(existsSync(join(dir, 'dosificador-estado.json')), false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
