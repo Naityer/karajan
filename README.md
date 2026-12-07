@@ -37,3 +37,5 @@ La CLI `kj` y el paquete de Atlas dev se construyen con `node atlas/build.mjs` y
 - [docs/laboratorio/componentes.md](docs/laboratorio/componentes.md): componentes y laboratorios.
 - [docs/referencia-api.md](docs/referencia-api.md): API HTTP, autenticación y configuración.
 - Contenedor: `docker compose -f deploy/docker-compose.yml up -d --build`. Limpieza de cachés: `python scripts/limpiar.py`.
+
+El contenedor instala las versiones fijadas en `requirements-linux.lock`, resueltas para Python 3.12 y Linux x86-64. Tras modificar `requirements.txt`, actualiza el bloqueo con `uv pip compile requirements.txt --python-version 3.12 --python-platform x86_64-unknown-linux-gnu -o requirements-linux.lock`, audítalo y reconstruye la imagen. Las instalaciones locales y del paquete usan los rangos de `requirements.txt` y `pyproject.toml`, respectivamente.
