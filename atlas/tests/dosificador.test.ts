@@ -9,7 +9,7 @@ import {
 } from '../src/dosificador-config';
 import { cuotaDeUso, estadoCuota, leerCuotaClaude, leerCuotaCodex, leerCuotaLimites, tiempoMs, ventanaDe } from '../src/dosificador-cuota';
 import {
-  DIA, HORA, MIN, agotamientoDe, backoffMin, burnDe, circuitoAbierto, claseDe, decidir, estimar, observarClase, pacing, proximoPermitido, registrarCoste, registrarLimite,
+  DIA, HORA, MIN, agotamientoDe, gradienteFreno, backoffMin, burnDe, circuitoAbierto, claseDe, decidir, estimar, observarClase, pacing, proximoPermitido, registrarCoste, registrarLimite,
   tiempoPonderado, transicionModo, validarEntrada, zDe, type EntradaDosificador, type TareaEntrada,
 } from '../src/dosificador';
 
@@ -32,6 +32,9 @@ function entrada(extra: Partial<EntradaDosificador> = {}): EntradaDosificador {
   };
 }
 const cfgCon = (parcial: unknown): ConfigDosificador => normalizarConfig(parcial);
+/** El controlador P clásico, sin el freno por gradiente (frena entero en cuanto se va por delante de la línea). */
+const SIN_GRADIENTE = { gradienteDesdePct: 0, adelantoMaxPct: 0 };
+const CLASICO = cfgCon({ pacing: SIN_GRADIENTE });
 
 describe('sondas de cuota', () => {
   it('Claude · statusline: five_hour y seven_day con used_percentage y resets_at en segundos', () => {
@@ -209,11 +212,11 @@ describe('pacer', () => {
   });
   it('por debajo de la línea no hay retraso; por encima, kp·error/tasa acotado por el máximo', () => {
     const v = CONFIG_BASE.planes['claude']!.ventanas[1]!;
-    assert.equal(pacing(CONFIG_BASE, v, { usadoPct: 10, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 }).retrasoMin, 0);
-    const p = pacing(CONFIG_BASE, v, { usadoPct: 50, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 });
+    assert.equal(pacing(CLASICO, v, { usadoPct: 10, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 }).retrasoMin, 0);
+    const p = pacing(CLASICO, v, { usadoPct: 50, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 });
     const tasa = 90 / 168;
     assert.ok(Math.abs(p.retrasoMin - ((50 - 90 * 3 / 7) / tasa) * 60) < 1e-6 || p.retrasoMin === CONFIG_BASE.pacing.retrasoMaxMin);
-    const mucho = pacing(cfgCon({ pacing: { retrasoMaxMin: 30 } }), v, { usadoPct: 85, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 });
+    const mucho = pacing(cfgCon({ pacing: { retrasoMaxMin: 30, ...SIN_GRADIENTE } }), v, { usadoPct: 85, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 });
     assert.equal(mucho.retrasoMin, 30);
     assert.equal(pacing(cfgCon({ pacing: { modo: 'asap' } }), v, { usadoPct: 85, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 }).retrasoMin, 0);
   });
@@ -433,7 +436,7 @@ describe('decidir', () => {
     assert.deepEqual(r.diferidas, []);
   });
   it('en modo frenado la decisión sale con lanzarEn en el futuro; por debajo de la línea sale ya (null)', () => {
-    const cfg = cfgCon({ pacing: { bandaMuertaPct: 0, histeresisCiclos: 1, retrasoMaxMin: 600 } });
+    const cfg = cfgCon({ pacing: { bandaMuertaPct: 0, histeresisCiclos: 1, retrasoMaxMin: 600, ...SIN_GRADIENTE } });
     const adelantado = entrada({ tareas: [tarea('a', { agente: 'claude' })], uso: { claude: uso(45), codex: uso(40) } });
     const est = decidir(adelantado, cfg, null).estado;
     const r = decidir(adelantado, cfg, est);
@@ -538,5 +541,42 @@ describe('contrato de entrada', () => {
       assert.equal(v.ok, false, JSON.stringify(m)?.slice(0, 80));
       if (!v.ok) assert.ok(v.error.length > 3);
     }
+  });
+});
+
+describe('freno por gradiente', () => {
+  const v = CONFIG_BASE.planes['claude']!.ventanas[1]!;
+  it('gradienteFreno: 0 lejos del techo, sube con curva hasta 1 en el techo; desde 0 = siempre 1', () => {
+    assert.equal(gradienteFreno(30, 90, 50, 3), 0);
+    assert.equal(gradienteFreno(45, 90, 50, 3), 0);
+    assert.ok(Math.abs(gradienteFreno(67.5, 90, 50, 3) - 0.125) < 1e-9);
+    assert.equal(gradienteFreno(90, 90, 50, 3), 1);
+    assert.equal(gradienteFreno(95, 90, 50, 3), 1);
+    assert.equal(gradienteFreno(10, 90, 0, 3), 1);
+  });
+  it('lejos del techo, ir algo por delante de la línea no retrasa (la cola fluye); el clásico sí retrasaba', () => {
+    // A mitad de semana (línea ≈ 38,6 %) con un 45 % de uso: 6,4 puntos por delante, dentro del adelanto tolerado.
+    const conGradiente = pacing(CONFIG_BASE, v, { usadoPct: 45, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 });
+    assert.equal(conGradiente.retrasoMin, 0);
+    assert.ok(conGradiente.errorPct! > 0);
+    assert.ok(pacing(CLASICO, v, { usadoPct: 45, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 }).retrasoMin > 0);
+  });
+  it('cerca del techo la tolerancia desaparece y vuelve a frenar como el clásico', () => {
+    const cerca = pacing(CONFIG_BASE, v, { usadoPct: 89, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 });
+    const clasico = pacing(CLASICO, v, { usadoPct: 89, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 });
+    assert.ok(cerca.gradiente > 0.9);
+    assert.ok(cerca.retrasoMin > 0 && clasico.retrasoMin - cerca.retrasoMin < 0.15 * clasico.retrasoMin + 1);
+  });
+  it('el uso personal previsto cuenta: con mucho por llegar, el freno empieza antes', () => {
+    const sinPersonal = pacing(CONFIG_BASE, v, { usadoPct: 50, reinicio: REINICIO, ahora: AHORA, reservaPct: 0 });
+    const conPersonal = pacing(CONFIG_BASE, v, { usadoPct: 50, reinicio: REINICIO, ahora: AHORA, reservaPct: 0, personalPrevistoPct: 25 });
+    assert.ok(conPersonal.gradiente > sinPersonal.gradiente);
+  });
+  it('decidir: lejos del techo y algo por delante de la línea, el modo sigue normal y la tarea sale ya', () => {
+    const cfg = cfgCon({ pacing: { bandaMuertaPct: 0, histeresisCiclos: 1 } });
+    const e = entrada({ tareas: [tarea('a', { agente: 'claude' })], uso: { claude: uso(42), codex: uso(40) } });
+    const r = decidir(e, cfg, decidir(e, cfg, null).estado);
+    assert.equal(r.agentes['claude']!.modo, 'normal');
+    assert.equal(r.decisiones[0]?.lanzarEn ?? null, null);
   });
 });

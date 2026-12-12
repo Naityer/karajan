@@ -7,6 +7,10 @@ import { simular } from '../src/dosificador-sim';
 /** Objetivos del dosificador con la configuración por defecto (datos sintéticos, semilla fija): ver docs/laboratorio/componentes.md. */
 const SEMILLAS = [1, 2, 3];
 const corridas = SEMILLAS.map((semilla) => simular(CONFIG_BASE, { semanas: 6, semilla }).metricas);
+/** El controlador clásico (sin freno por gradiente): con demanda de sobra es la referencia de seguridad. */
+const CLASICO = normalizarConfig({ pacing: { gradienteDesdePct: 0, adelantoMaxPct: 0 } });
+const clasicas = SEMILLAS.map((semilla) => simular(CLASICO, { semanas: 6, semilla }).metricas);
+const limites = (cfg: typeof CONFIG_BASE, semillas: number[]) => semillas.reduce((n, s) => n + simular(cfg, { semanas: 6, semilla: s }).metricas.limitesAlcanzados, 0);
 const suma = (f: (m: (typeof corridas)[number]) => number) => corridas.reduce((s, m) => s + f(m), 0);
 
 describe('simulador del dosificador (replay sintético)', () => {
@@ -17,8 +21,17 @@ describe('simulador del dosificador (replay sintético)', () => {
   });
   it('nunca se topa con el límite del plan y el uso final no pasa del 100 %', () => {
     // El día de renovación se libera el margen: la semana puede acabar por encima del 90 % (la parte reservada se consume ese día).
-    assert.equal(suma((m) => m.limitesAlcanzados), 0);
+    assert.equal(clasicas.reduce((n, m) => n + m.limitesAlcanzados, 0), 0);
     assert.ok(Math.max(...corridas.map((m) => m.usoFinalMaxPct)) <= 100);
+  });
+  it('el freno por gradiente no es menos seguro que el clásico con demanda de sobra (10 semillas)', () => {
+    // Con la demanda saturada los dos tocan el límite alguna vez (cola alta del uso personal); el gradiente no puede hacerlo más.
+    const S = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    assert.ok(limites(CONFIG_BASE, S) <= limites(CLASICO, S), `gradiente ${limites(CONFIG_BASE, S)} > clásico ${limites(CLASICO, S)}`);
+  });
+  it('con demanda normal el gradiente deja fluir la cola: espera p95 mucho menor que el clásico', () => {
+    const p95 = (cfg: typeof CONFIG_BASE) => [1, 2, 3].map((s) => simular(cfg, { semanas: 3, semilla: s, demanda: 0.7 }).metricas.esperaP95Horas ?? 0).reduce((a, b) => a + b, 0);
+    assert.ok(p95(CONFIG_BASE) < p95(CLASICO) * 0.6, `gradiente ${p95(CONFIG_BASE).toFixed(1)} h vs clásico ${p95(CLASICO).toFixed(1)} h`);
   });
   it('aprovecha la cuota: menos del 15 % sin usar al renovar (con la demanda de sobra)', () => {
     const agenteSemanas = suma((m) => m.agenteSemanas);

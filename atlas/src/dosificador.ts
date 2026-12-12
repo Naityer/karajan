@@ -262,18 +262,40 @@ export interface Pacing {
   techoPct: number; presupuestoPct: number; lineaPct: number | null; errorPct: number | null; tasaIdealPorHora: number | null;
   /** Retraso que pide el controlador P (min), antes de la banda muerta y la histéresis; 0 sin fecha de reinicio. */
   retrasoMin: number; sinFecha: boolean; fraccion: number | null;
+  /** Cuánto pesa el freno de ritmo (0..1) según lo cerca que está el uso previsto del techo (ver `gradienteFreno`). */
+  gradiente: number;
+  /** Error sobre la línea descontado el adelanto que el gradiente tolera; es el que mueve el modo y el controlador P. */
+  errorEfectivoPct?: number | null;
+}
+
+/**
+ * Freno por gradiente (0..1): cuánto se aplica el control de ritmo según lo cerca del techo que esté el uso (con lo ya comprometido).
+ * Por debajo de `desdePct` % del techo vale 0 —ir por delante de la línea ideal no retiene nada y la cola fluye—; de ahí al techo sube
+ * con curva `exponente` hasta 1, donde el ritmo frena entero. `desdePct` 0 = siempre 1 (el comportamiento anterior). PURA.
+ */
+export function gradienteFreno(usadoPct: number, techoPct: number, desdePct: number, exponente: number): number {
+  if (desdePct <= 0) return 1;
+  if (techoPct <= 0) return 1;
+  const u = usadoPct / techoPct, u0 = desdePct / 100;
+  if (u <= u0) return 0;
+  return clamp((u - u0) / Math.max(1e-6, 1 - u0), 0, 1) ** exponente;
 }
 /**
  * Línea ideal y controlador P de una ventana. `lineaPct` = (límite − margen)·f, con f la fracción de horas útiles ya transcurridas;
  * `errorPct` = uso − línea (positivo: vamos por delante); `retrasoMin` = clamp(kp·error/tasaIdeal, 0, retrasoMax).
  */
-export function pacing(cfg: ConfigDosificador, v: VentanaCfg, o: { usadoPct: number; reinicio: number | null; ahora: number; reservaPct: number; comprometidoPct?: number; topePct?: number | null; sinMargen?: boolean }): Pacing {
+export function pacing(cfg: ConfigDosificador, v: VentanaCfg, o: { usadoPct: number; reinicio: number | null; ahora: number; reservaPct: number; comprometidoPct?: number; topePct?: number | null; sinMargen?: boolean; /** Uso personal previsto hasta el reinicio (%): cuenta para el gradiente. */ personalPrevistoPct?: number }): Pacing {
   // El último día antes de la renovación (`sinMargen`) se libera el margen: se puede consumir lo reservado.
   const margen = o.sinMargen ? 0 : Math.min(cfg.margenSeguridadPct, v.limitePct - 0.1);
   // El tope del agente es un techo duro: nunca se pasa, aunque el margen y la reserva dejaran más.
   const techo = Math.min(Math.max(0, v.limitePct - margen - o.reservaPct), o.topePct ?? Infinity);
   const presupuesto = Math.max(0, techo - o.usadoPct - (o.comprometidoPct ?? 0));
-  if (o.reinicio === null || o.reinicio <= o.ahora) return { techoPct: techo, presupuestoPct: presupuesto, lineaPct: null, errorPct: null, tasaIdealPorHora: null, retrasoMin: 0, sinFecha: true, fraccion: null };
+  // El gradiente se mide siempre contra el techo CON margen: el día de renovación (margen liberado) el freno no se relaja por ello.
+  const techoGradiente = Math.min(Math.max(0, v.limitePct - Math.min(cfg.margenSeguridadPct, v.limitePct - 0.1) - o.reservaPct), o.topePct ?? Infinity);
+  // Se mide con el uso PREVISTO al renovar (lo usado, lo comprometido y lo personal que falta): consumir pronto no deja sin hueco al uso
+  // personal de los días que quedan.
+  const gradiente = gradienteFreno(o.usadoPct + (o.comprometidoPct ?? 0) + (o.personalPrevistoPct ?? 0), techoGradiente, cfg.pacing.gradienteDesdePct ?? 0, cfg.pacing.gradienteExponente ?? 2);
+  if (o.reinicio === null || o.reinicio <= o.ahora) return { techoPct: techo, presupuestoPct: presupuesto, lineaPct: null, errorPct: null, tasaIdealPorHora: null, retrasoMin: 0, sinFecha: true, fraccion: null, gradiente };
   const dur = v.duracionMin * MIN, inicio = o.reinicio - dur;
   const total = tiempoPonderado(cfg.horario, inicio, o.reinicio);
   const pasado = tiempoPonderado(cfg.horario, inicio, clamp(o.ahora, inicio, o.reinicio));
@@ -281,8 +303,12 @@ export function pacing(cfg: ConfigDosificador, v: VentanaCfg, o: { usadoPct: num
   const linea = (v.limitePct - margen) * f;
   const error = o.usadoPct - linea;
   const tasa = total > 0 ? (v.limitePct - margen) / total : null;
-  const retraso = cfg.pacing.modo === 'lineal_p' && error > 0 && tasa ? clamp(cfg.pacing.kp * (error / tasa) * 60, 0, cfg.pacing.retrasoMaxMin) : 0;
-  return { techoPct: techo, presupuestoPct: presupuesto, lineaPct: linea, errorPct: error, tasaIdealPorHora: tasa, retrasoMin: retraso, sinFecha: false, fraccion: f };
+  // Gradiente: lejos del techo se tolera ir por delante de la línea hasta `adelantoMaxPct`; esa tolerancia se reduce a 0 al acercarse al
+  // techo (freno 1). El controlador P y el modo trabajan con el error que excede lo tolerado.
+  const tolerado = (1 - gradiente) * (cfg.pacing.adelantoMaxPct ?? 0);
+  const efectivo = error - tolerado;
+  const retraso = cfg.pacing.modo === 'lineal_p' && efectivo > 0 && tasa ? clamp(cfg.pacing.kp * (efectivo / tasa) * 60, 0, cfg.pacing.retrasoMaxMin) : 0;
+  return { techoPct: techo, presupuestoPct: presupuesto, lineaPct: linea, errorPct: error, errorEfectivoPct: efectivo, tasaIdealPorHora: tasa, retrasoMin: retraso, sinFecha: false, fraccion: f, gradiente };
 }
 
 /** Histéresis del modo: bloqueado manda al instante; entre normal y frenado hacen falta `ciclos` ciclos seguidos fuera de la banda. */
@@ -353,7 +379,9 @@ function preparar(a: string, entrada: EntradaDosificador, cfg: ConfigDosificador
   const diaRenov = R !== null && R - ahora <= DIA;
   // Sin dato semanal no se sabe si se llegó al objetivo: el tope de 5 h sigue vigente (fail-closed).
   const semanalEnObjetivo = U === null || U >= sem.limitePct - cfg.margenSeguridadPct;
-  const pac = U === null ? null : pacing(cfg, sem, { usadoPct: U, reinicio: R, ahora, reservaPct: diaRenov ? 0 : reserva, comprometidoPct: inflight, topePct: cfg.planes[a]!.topePct ?? null, sinMargen: diaRenov });
+  // Uso personal previsto hasta el reinicio con el perfil aprendido (percentil de la reserva), aunque la reserva sea fija: solo pesa en el gradiente.
+  const personalPrevisto = U === null ? 0 : reservaPersonal({ ...cfg, reserva: { ...cfg.reserva, modo: 'perfil' } }, est.personal[a], frac, R !== null ? (R - ahora) / DIA : durSem / DIA);
+  const pac = U === null ? null : pacing(cfg, sem, { usadoPct: U, reinicio: R, ahora, reservaPct: diaRenov ? 0 : reserva, comprometidoPct: inflight, topePct: cfg.planes[a]!.topePct ?? null, sinMargen: diaRenov, personalPrevistoPct: personalPrevisto });
   // Ritmo al que se repone el presupuesto: lo que queda, repartido en las horas útiles hasta el reinicio (o la ventana entera sin fecha).
   let tasa: number | null = null;
   if (pac) {
@@ -419,7 +447,7 @@ export function decidir(entrada: EntradaDosificador, cfg: ConfigDosificador = CO
     const m = est.modos[a] ?? { modo: 'normal' as Modo, pendiente: 0, cambios: 0 };
     if (p.pac && (p.datos === 'ok' || cfg.modoSimulacion)) {
       const bloqueado = p.U! >= p.pac.techoPct;
-      const t = transicionModo(m.modo, m.pendiente, { bloqueado, error: cfg.pacing.modo === 'asap' ? 0 : p.pac.errorPct, banda: cfg.pacing.bandaMuertaPct, ciclos: cfg.pacing.histeresisCiclos });
+      const t = transicionModo(m.modo, m.pendiente, { bloqueado, error: cfg.pacing.modo === 'asap' ? 0 : p.pac.errorEfectivoPct ?? p.pac.errorPct, banda: cfg.pacing.bandaMuertaPct, ciclos: cfg.pacing.histeresisCiclos });
       est.modos[a] = { modo: t.modo, pendiente: t.pendiente, cambios: m.cambios + (t.modo !== m.modo ? 1 : 0) };
     } else est.modos[a] = m;
     p.modo = est.modos[a]!.modo;

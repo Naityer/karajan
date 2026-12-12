@@ -53,7 +53,14 @@ export interface ConfigDosificador {
   margen5hPct: number;
   reserva: { modo: 'fijo' | 'perfil'; fijaPct: number; percentil: number; minimoPctDia: number; alfa: number };
   horario: Horario;
-  pacing: { modo: 'asap' | 'lineal_p'; kp: number; bandaMuertaPct: number; retrasoMaxMin: number; maxRafagaPct: number; histeresisCiclos: number };
+  pacing: { modo: 'asap' | 'lineal_p'; kp: number; bandaMuertaPct: number; retrasoMaxMin: number; maxRafagaPct: number; histeresisCiclos: number;
+    /**
+     * Freno por gradiente: por debajo de este % del techo el ritmo no frena nada (fluye y deja operar el modo adaptativo de la cola);
+     * de ahí al techo el freno crece de 0 a 1 (curva `gradienteExponente`). 0 = frenar siempre entero, como antes.
+     */
+    gradienteDesdePct: number; gradienteExponente: number;
+    /** Cuánto (% del plan) se tolera ir por delante de la línea ideal lejos del techo; se reduce a 0 con el gradiente. */
+    adelantoMaxPct: number };
   cola: { prioridadDefecto: Prioridad; agingPorHora: number; backfill: boolean };
   concurrencia: { porAgente: Record<string, number>; porEquipo: number };
   afinidad: { pesoRepo: number; pesoEquipoPreferido: number; agentePorTipo: Record<string, string> };
@@ -92,7 +99,7 @@ export const CONFIG_BASE: ConfigDosificador = {
   margen5hPct: 10,
   reserva: { modo: 'fijo', fijaPct: 0, percentil: 0.8, minimoPctDia: 0.5, alfa: 0.2 },
   horario: { zona: 'Europe/Madrid', silencio: null, trabajo: null },
-  pacing: { modo: 'lineal_p', kp: 1, bandaMuertaPct: 3, retrasoMaxMin: 360, maxRafagaPct: 8, histeresisCiclos: 3 },
+  pacing: { modo: 'lineal_p', kp: 1, bandaMuertaPct: 3, retrasoMaxMin: 360, maxRafagaPct: 8, histeresisCiclos: 3, gradienteDesdePct: 50, gradienteExponente: 3, adelantoMaxPct: 10 },
   cola: { prioridadDefecto: 'normal', agingPorHora: 5, backfill: true },
   concurrencia: { porAgente: { claude: 1, codex: 1 }, porEquipo: 1 },
   afinidad: { pesoRepo: 2, pesoEquipoPreferido: 3, agentePorTipo: {} },
@@ -182,6 +189,7 @@ export function normalizarConfig(crudo: unknown): ConfigDosificador {
       pacing: {
         modo: elegir(p['modo'], ['asap', 'lineal_p'] as const, B.pacing.modo), kp: num(p['kp'], B.pacing.kp, 0, 20), bandaMuertaPct: num(p['bandaMuertaPct'], B.pacing.bandaMuertaPct, 0, 50),
         retrasoMaxMin: ent(p['retrasoMaxMin'], B.pacing.retrasoMaxMin, 0, 10_080), maxRafagaPct: num(p['maxRafagaPct'], B.pacing.maxRafagaPct, 0.1, 100), histeresisCiclos: ent(p['histeresisCiclos'], B.pacing.histeresisCiclos, 1, 100),
+        gradienteDesdePct: num(p['gradienteDesdePct'], B.pacing.gradienteDesdePct, 0, 99), gradienteExponente: num(p['gradienteExponente'], B.pacing.gradienteExponente, 0.5, 6), adelantoMaxPct: num(p['adelantoMaxPct'], B.pacing.adelantoMaxPct, 0, 50),
       },
       cola: { prioridadDefecto: elegir(c['prioridadDefecto'], PRIORIDADES, B.cola.prioridadDefecto), agingPorHora: num(c['agingPorHora'], B.cola.agingPorHora, 0, 100), backfill: bool(c['backfill'], B.cola.backfill) },
       concurrencia: { porAgente, porEquipo: ent(cc['porEquipo'], B.concurrencia.porEquipo, 0, 20) },
