@@ -99,6 +99,7 @@ class SkillInfo(BaseModel):
     applies_to: list[str] = Field(default_factory=list)
     install_command: str | None = None
     repo_url: str | None = None
+    repo_path: str | None = None  # carpeta de la skill dentro de un repositorio con varias
 
 
 class SkillInstallResult(BaseModel):

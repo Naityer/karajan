@@ -11,6 +11,7 @@ from pathlib import Path
 
 ALIASES: dict[str, tuple[str, ...]] = {
     "modern-web-guidance": ("modernizacion web", "web modernization", "browser compatibility", "compatibilidad web", "web accessibility", "accesibilidad web", "web performance", "rendimiento web"),
+    "openmaic": ("openmaic", "clase interactiva", "clases interactivas", "leccion interactiva", "interactive classroom", "simulacion didactica", "simulaciones didacticas", "recursos didacticos", "material didactico", "cuestionario", "cuestionarios", "diapositivas didacticas"),
     "repo-analyzer": ("repositorio", "repository", "codebase"),
     "frontend-builder": ("frontend", "interfaz", "dashboard", "react", "css"),
     "backend-builder": ("backend", "endpoint", "api", "base de datos"),

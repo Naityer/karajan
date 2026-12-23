@@ -26,6 +26,7 @@ _SKILLS: tuple[dict, ...] = (
 # desde el panel de Agentes). `repo_url` apunta al repositorio de origen.
 _GITHUB_SKILLS: tuple[dict, ...] = (
     {"name": "modern-web-guidance", "description": "Modernización web: HTML, CSS, JavaScript del navegador, accesibilidad, rendimiento y compatibilidad. GoogleChrome Modern Web Guidance.", "applies_to": ["claude", "codex"], "repo_url": "https://github.com/GoogleChrome/modern-web-guidance", "repo_path": "skills/modern-web-guidance"},
+    {"name": "openmaic", "description": "Clases interactivas multiagente: genera lecciones, simulaciones didácticas, cuestionarios y diapositivas. Guía para instalar, usar y ampliar OpenMAIC (requiere su servidor y clave de un proveedor).", "applies_to": ["claude", "codex"], "repo_url": "https://github.com/THU-MAIC/OpenMAIC", "repo_path": "skills/openmaic"},
     {"name": "docx", "description": "Crear, leer y editar documentos Word (.docx).", "applies_to": ["claude", "codex"], "repo_url": "https://github.com/anthropics/skills"},
     {"name": "pptx", "description": "Crear y editar presentaciones PowerPoint (.pptx).", "applies_to": ["claude", "codex"], "repo_url": "https://github.com/anthropics/skills"},
     {"name": "xlsx", "description": "Crear, leer y editar hojas de cálculo (.xlsx/.csv).", "applies_to": ["claude", "codex"], "repo_url": "https://github.com/anthropics/skills"},
@@ -89,6 +90,7 @@ def list_skills() -> list[SkillInfo]:
             applies_to=skill["applies_to"],
             install_command=None if installed else f"claude skill install {skill['name']}",
             repo_url=skill.get("repo_url"),
+            repo_path=skill.get("repo_path"),
         )
         for skill in (*_SKILLS, *_GITHUB_SKILLS, *_LOCAL_SKILLS)
     ]

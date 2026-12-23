@@ -168,6 +168,8 @@ _CAPABILITIES: dict[str, tuple[str, ...]] = {
     "web-accessibility": ("web accessibility", "accesibilidad web", "accessible html"),
     "web-performance": ("web performance", "rendimiento web", "core web vitals"),
     "browser-compatibility": ("browser compatibility", "compatibilidad web", "compatibilidad de navegadores"),
+    "interactive-teaching": ("interactive classroom", "interactive lesson", "lesson plan", "clase interactiva", "clases interactivas", "leccion interactiva", "simulacion didactica", "simulaciones didacticas", "recursos didacticos", "material didactico"),
+    "assessment-authoring": ("quiz generation", "quiz authoring", "cuestionario", "cuestionarios"),
     "map-markers": ("map markers", "markers", "marcadores"),
     "map-routes": ("map routes", "routes on a map", "rutas", "rutas en mapa"),
 }
@@ -212,6 +214,8 @@ _TAXONOMY_BY_CAPABILITY: dict[str, str] = {
     "web-accessibility": "web",
     "web-performance": "web",
     "browser-compatibility": "web",
+    "interactive-teaching": "education",
+    "assessment-authoring": "education",
     "map-markers": "web",
     "map-routes": "web",
 }
