@@ -45,12 +45,34 @@ export interface Horario {
   /** Horas en que la persona trabaja: el dosificador cuenta con `peso` (0-1) de ritmo en ellas para dejarle cuota. null = sin distinguir. */
   trabajo: { dias: number[]; desde: number; hasta: number; peso: number } | null;
 }
+/** Cuándo vale una regla de reserva (todas las condiciones puestas se cumplen a la vez). Horas y días en la zona del horario. */
+export interface CondicionReserva {
+  /** Hoy es el día (fecha local) en que se renueva la ventana semanal. */
+  renovacion?: boolean;
+  /** Quedan como mucho N horas para el reinicio semanal. */
+  ultimasHoras?: number;
+  /** Días de la semana (0 = domingo). */
+  dias?: number[];
+  /** Franja horaria [desde, hasta) en horas locales (puede cruzar la medianoche). */
+  desdeHora?: number; hastaHora?: number;
+  /** El % semanal usado está entre estos valores. */
+  usadoMinPct?: number; usadoMaxPct?: number;
+}
+/** Una regla de reserva: si se cumple `cuando`, su margen sustituye al general. La primera que se cumple manda. */
+export interface ReglaReserva { nombre: string; cuando: CondicionReserva; margenPct: number; margen5hPct: number | null }
+/** Objetivo de gasto: llegar al `dia`/`hora` (zona del horario) con a lo sumo `usadoPct` % usado. Dibuja la línea ideal por tramos. */
+export interface ObjetivoReserva { dia: number; hora: number; usadoPct: number }
+
 export interface ConfigDosificador {
   planes: Record<string, PlanAgente>;
   /** % del plan que se deja SIN usar al renovar (margen de seguridad de la ventana semanal). */
   margenSeguridadPct: number;
   /** % de la ventana de 5 h que se deja libre. */
   margen5hPct: number;
+  /** Reglas condicionales que sustituyen a los márgenes anteriores (p. ej. sin reserva el día de la renovación). */
+  reservaReglas: ReglaReserva[];
+  /** Puntos de control de la línea ideal de gasto semanal (p. ej. llegar al lunes con el 40 %). */
+  reservaObjetivos: ObjetivoReserva[];
   reserva: { modo: 'fijo' | 'perfil'; fijaPct: number; percentil: number; minimoPctDia: number; alfa: number };
   horario: Horario;
   pacing: { modo: 'asap' | 'lineal_p'; kp: number; bandaMuertaPct: number; retrasoMaxMin: number; maxRafagaPct: number; histeresisCiclos: number;
@@ -97,6 +119,8 @@ export const CONFIG_BASE: ConfigDosificador = {
   planes: { claude: PLAN_CLAUDE, codex: PLAN_CODEX },
   margenSeguridadPct: 10,
   margen5hPct: 10,
+  reservaReglas: [],
+  reservaObjetivos: [],
   reserva: { modo: 'fijo', fijaPct: 0, percentil: 0.8, minimoPctDia: 0.5, alfa: 0.2 },
   horario: { zona: 'Europe/Madrid', silencio: null, trabajo: null },
   pacing: { modo: 'lineal_p', kp: 1, bandaMuertaPct: 3, retrasoMaxMin: 360, maxRafagaPct: 8, histeresisCiclos: 3, gradienteDesdePct: 50, gradienteExponente: 3, adelantoMaxPct: 10 },
@@ -124,6 +148,31 @@ const bool = (v: unknown, def: boolean) => (typeof v === 'boolean' ? v : def);
 const elegir = <T extends string>(v: unknown, opciones: readonly T[], def: T): T => (typeof v === 'string' && (opciones as readonly string[]).includes(v) ? v as T : def);
 const nombre = (v: unknown): string | null => (typeof v === 'string' && /^[\w.-]{1,40}$/.test(v) ? v : null);
 const hora = (v: unknown, def: number) => ent(v, def, 0, 24);
+
+const opcional = (v: unknown, min: number, max: number): number | undefined => (v === undefined || v === null || v === '' ? undefined : num(v, min, min, max));
+function condicionReserva(v: unknown): CondicionReserva {
+  const o = obj(v), c: CondicionReserva = {};
+  if (o['renovacion'] === true) c.renovacion = true;
+  const horas = opcional(o['ultimasHoras'], 0, 168); if (horas !== undefined) c.ultimasHoras = horas;
+  if (Array.isArray(o['dias']) && o['dias'].length) c.dias = [...new Set(o['dias'].map((d) => ent(d, 0, 0, 6)))].slice(0, 7);
+  const desde = opcional(o['desdeHora'], 0, 24), hasta = opcional(o['hastaHora'], 0, 24);
+  if (desde !== undefined && hasta !== undefined) { c.desdeHora = Math.round(desde); c.hastaHora = Math.round(hasta); }
+  const min = opcional(o['usadoMinPct'], 0, 100), max = opcional(o['usadoMaxPct'], 0, 100);
+  if (min !== undefined) c.usadoMinPct = min;
+  if (max !== undefined) c.usadoMaxPct = max;
+  return c;
+}
+function reglasReserva(v: unknown): ReglaReserva[] {
+  if (!Array.isArray(v)) return [];
+  return v.slice(0, 20).map((r, i) => {
+    const o = obj(r);
+    return { nombre: typeof o['nombre'] === 'string' && o['nombre'].trim() ? o['nombre'].trim().slice(0, 60) : `Regla ${i + 1}`, cuando: condicionReserva(o['cuando']), margenPct: num(o['margenPct'], 0, 0, 100), margen5hPct: opcional(o['margen5hPct'], 0, 100) ?? null };
+  });
+}
+function objetivosReserva(v: unknown): ObjetivoReserva[] {
+  if (!Array.isArray(v)) return [];
+  return v.slice(0, 14).map((r) => { const o = obj(r); return { dia: ent(o['dia'], 1, 0, 6), hora: ent(o['hora'], 0, 0, 23), usadoPct: num(o['usadoPct'], 50, 0, 100) }; });
+}
 
 function ventana(v: unknown, def: VentanaCfg): VentanaCfg {
   const o = obj(v);
@@ -184,6 +233,8 @@ export function normalizarConfig(crudo: unknown): ConfigDosificador {
       planes,
       margenSeguridadPct: num(o['margenSeguridadPct'], B.margenSeguridadPct, 0, 100),
       margen5hPct: num(o['margen5hPct'], B.margen5hPct, 0, 100),
+      reservaReglas: reglasReserva(o['reservaReglas']),
+      reservaObjetivos: objetivosReserva(o['reservaObjetivos']),
       reserva: { modo: elegir(r['modo'], ['fijo', 'perfil'] as const, B.reserva.modo), fijaPct: num(r['fijaPct'], B.reserva.fijaPct, 0, 60), percentil: num(r['percentil'], B.reserva.percentil, 0.5, 0.99), minimoPctDia: num(r['minimoPctDia'], B.reserva.minimoPctDia, 0, 20), alfa: num(r['alfa'], B.reserva.alfa, 0.01, 1) },
       horario: { zona, silencio, trabajo },
       pacing: {

@@ -210,4 +210,18 @@ describe('API del dosificador', () => {
     assert.equal(a.configuracion['margen_seguridad_pct'], 10);
     assert.ok(a.operacion.extra && 'tareas_en_vuelo' in a.operacion.extra);
   });
+
+  it('guardar 0 y 0 con una regla lo conserva todo y olvida los retrasos concedidos antes', async () => {
+    const f = join(datos, 'dosificador-estado.json'), est = JSON.parse(readFileSync(f, 'utf8')) as { leases: Record<string, object> };
+    const lease = { agente: 'claude', equipo: 'pc', clase: '2|x|claude', costePct: 1, peor: 2, motivo: 'frenado', hasta: Date.now() + 9e6 };
+    writeFileSync(f, JSON.stringify({ ...est, leases: { esperando: { ...lease, lanzarEn: Date.now() + 6e6 }, enVuelo: { ...lease, lanzarEn: null } } }));
+    const regla = { nombre: 'Lunes', cuando: { dias: [1] }, margenPct: 5, margen5hPct: null };
+    const r = await llamar('PUT /dosificador/config', { body: { margenSeguridadPct: 0, margen5hPct: 0, reservaReglas: [regla] } });
+    assert.equal(r.status, 200);
+    const cfg = (await llamar('GET /dosificador/config')).body['config'] as Record<string, unknown>;
+    assert.equal(cfg['margenSeguridadPct'], 0);
+    assert.equal(cfg['margen5hPct'], 0);
+    assert.deepEqual(cfg['reservaReglas'], [regla]);
+    assert.deepEqual(Object.keys((JSON.parse(readFileSync(f, 'utf8')) as { leases: object }).leases), ['enVuelo']);
+  });
 });

@@ -1,6 +1,6 @@
 import {
   CONFIG_BASE, MAX_REGISTRO_RELEVOS, PUNTOS_PRIORIDAD, PRIORIDADES, estadoInicial, normalizarEstado,
-  type ConfigDosificador, type EstadoDosificador, type Horario, type Modo, type PoliticaRelevo, type Prioridad, type VentanaCfg,
+  type CondicionReserva, type ConfigDosificador, type EstadoDosificador, type Horario, type Modo, type PoliticaRelevo, type Prioridad, type VentanaCfg,
 } from './dosificador-config';
 import { cuotaDeUso, estadoCuota, ventanaDe, type EstadoDato } from './dosificador-cuota';
 
@@ -39,6 +39,8 @@ export interface InfoAgente {
   datos: EstadoDato; disponible: boolean; usadoPct: number | null; usadoSesionPct: number | null; reinicio: number | null; reinicioSesion: number | null;
   limitePct: number; techoPct: number | null; presupuestoPct: number | null; comprometidoPct: number; reservaPct: number; lineaPct: number | null; errorPct: number | null;
   modo: Modo; retrasoMin: number; tasaPorHora: number | null; burn: number | null; agotamiento: string | null; circuitoHasta: number | null; sinFecha: boolean; fichas: number | null;
+  /** Reservas a 0: nada se retrasa por ritmo. `regla`: la regla de reserva que rige ahora (null = la reserva general). */
+  sinFreno: boolean; regla: string | null; margenPct: number;
 }
 export interface Resultado { decisiones: Decision[]; diferidas: Diferida[]; estado: EstadoDosificador; resumen: ResumenEstado; agentes: Record<string, InfoAgente> }
 
@@ -258,6 +260,79 @@ export function reservaPersonal(cfg: ConfigDosificador, personal: { media: numbe
   return Math.max(R.minimoPctDia, p) * Math.max(0, diasRestantes);
 }
 
+const formateadoresFecha = new Map<string, Intl.DateTimeFormat>();
+/** Fecha local (`AAAA-MM-DD`) de `ms` en la zona del horario. */
+function fechaLocal(zona: string, ms: number): string {
+  let f = formateadoresFecha.get(zona);
+  if (!f) {
+    try { f = new Intl.DateTimeFormat('en-CA', { timeZone: zona, year: 'numeric', month: '2-digit', day: '2-digit' }); } catch { f = new Intl.DateTimeFormat('en-CA', { timeZone: 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' }); }
+    formateadoresFecha.set(zona, f);
+  }
+  return f.format(new Date(ms));
+}
+
+/** ¿Se cumple la condición de la regla ahora? Una condición vacía no se cumple nunca (una regla sin criterio no debe pisar el margen general). */
+export function cumpleCondicion(c: CondicionReserva, h: Horario, o: { ahora: number; reinicio: number | null; usadoPct: number | null }): boolean {
+  const puestas = [c.renovacion, c.ultimasHoras, c.dias, c.desdeHora, c.usadoMinPct, c.usadoMaxPct].filter((x) => x !== undefined);
+  if (!puestas.length) return false;
+  if (c.renovacion && (o.reinicio === null || fechaLocal(h.zona, o.ahora) !== fechaLocal(h.zona, o.reinicio))) return false;
+  if (c.ultimasHoras !== undefined && (o.reinicio === null || o.reinicio - o.ahora > c.ultimasHoras * HORA)) return false;
+  const local = horaLocal(h.zona, o.ahora);
+  if (c.dias && !c.dias.includes(local.dia)) return false;
+  if (c.desdeHora !== undefined && c.hastaHora !== undefined && !enRango(local.hora, c.desdeHora, c.hastaHora)) return false;
+  if ((c.usadoMinPct !== undefined || c.usadoMaxPct !== undefined) && o.usadoPct === null) return false;
+  if (c.usadoMinPct !== undefined && o.usadoPct! < c.usadoMinPct) return false;
+  if (c.usadoMaxPct !== undefined && o.usadoPct! > c.usadoMaxPct) return false;
+  return true;
+}
+
+export interface MargenesEfectivos { semanalPct: number; ventana5hPct: number; regla: string | null }
+/** Los márgenes que rigen ahora: los de la primera regla que se cumple o, si ninguna, los generales. */
+export function margenesEfectivos(cfg: ConfigDosificador, o: { ahora: number; reinicio: number | null; usadoPct: number | null }): MargenesEfectivos {
+  for (const r of cfg.reservaReglas) {
+    if (cumpleCondicion(r.cuando, cfg.horario, o)) return { semanalPct: r.margenPct, ventana5hPct: r.margen5hPct ?? cfg.margen5hPct, regla: r.nombre };
+  }
+  return { semanalPct: cfg.margenSeguridadPct, ventana5hPct: cfg.margen5hPct, regla: null };
+}
+
+/**
+ * ¿Rige «sin reserva ni frenos»? Con las dos reservas vigentes a 0 (generales o de la regla que se cumple) y sin reserva personal, la persona
+ * no quiere guardar nada: las tareas salen hasta el límite real del plan. Un objetivo de gasto pide un ritmo concreto, así que lo mantiene.
+ */
+export const sinFrenos = (cfg: ConfigDosificador, m: MargenesEfectivos): boolean =>
+  m.semanalPct === 0 && m.ventana5hPct === 0 && cfg.reserva.modo === 'fijo' && cfg.reserva.fijaPct === 0 && cfg.reservaObjetivos.length === 0;
+
+/** Instantes (ms) de cada objetivo dentro de (inicio, reinicio), ordenados; recorre las horas de la ventana. */
+function instantesObjetivo(cfg: ConfigDosificador, inicio: number, reinicio: number): { t: number; pct: number }[] {
+  const puntos: { t: number; pct: number }[] = [];
+  const primera = Math.ceil(inicio / HORA) * HORA;
+  for (const ob of cfg.reservaObjetivos) {
+    for (let t = primera; t <= reinicio; t += HORA) {
+      const l = horaLocal(cfg.horario.zona, t);
+      if (l.dia === ob.dia && l.hora === ob.hora && t > inicio) { puntos.push({ t, pct: ob.usadoPct }); break; }
+    }
+  }
+  return puntos.sort((a, b) => a.t - b.t);
+}
+
+/**
+ * Línea ideal por tramos con los objetivos de la config: de 0 % al inicio de la ventana a `finPct` en el reinicio, pasando por cada
+ * objetivo (nunca decrece y nunca pasa de `finPct`). null sin objetivos en esta ventana: manda la recta por horas útiles.
+ */
+export function lineaObjetivoPct(cfg: ConfigDosificador, o: { inicio: number; reinicio: number; ahora: number; finPct: number }): number | null {
+  const objetivos = instantesObjetivo(cfg, o.inicio, o.reinicio);
+  if (!objetivos.length) return null;
+  const pts: { t: number; pct: number }[] = [{ t: o.inicio, pct: 0 }];
+  for (const p of objetivos) pts.push({ t: p.t, pct: clamp(p.pct, pts[pts.length - 1]!.pct, o.finPct) });
+  pts.push({ t: o.reinicio, pct: Math.max(o.finPct, pts[pts.length - 1]!.pct) });
+  const ahora = clamp(o.ahora, o.inicio, o.reinicio);
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1]!, b = pts[i]!;
+    if (ahora <= b.t) return b.t === a.t ? b.pct : a.pct + ((b.pct - a.pct) * (ahora - a.t)) / (b.t - a.t);
+  }
+  return pts[pts.length - 1]!.pct;
+}
+
 export interface Pacing {
   techoPct: number; presupuestoPct: number; lineaPct: number | null; errorPct: number | null; tasaIdealPorHora: number | null;
   /** Retraso que pide el controlador P (min), antes de la banda muerta y la histéresis; 0 sin fecha de reinicio. */
@@ -284,14 +359,20 @@ export function gradienteFreno(usadoPct: number, techoPct: number, desdePct: num
  * Línea ideal y controlador P de una ventana. `lineaPct` = (límite − margen)·f, con f la fracción de horas útiles ya transcurridas;
  * `errorPct` = uso − línea (positivo: vamos por delante); `retrasoMin` = clamp(kp·error/tasaIdeal, 0, retrasoMax).
  */
-export function pacing(cfg: ConfigDosificador, v: VentanaCfg, o: { usadoPct: number; reinicio: number | null; ahora: number; reservaPct: number; comprometidoPct?: number; topePct?: number | null; sinMargen?: boolean; /** Uso personal previsto hasta el reinicio (%): cuenta para el gradiente. */ personalPrevistoPct?: number }): Pacing {
+export function pacing(cfg: ConfigDosificador, v: VentanaCfg, o: {
+  usadoPct: number; reinicio: number | null; ahora: number; reservaPct: number; comprometidoPct?: number; topePct?: number | null;
+  /** Margen que rige ahora (el general o el de la regla que se cumple). Sin él, el general. */ margenPct?: number;
+  sinMargen?: boolean; /** Uso personal previsto hasta el reinicio (%): cuenta para el gradiente. */ personalPrevistoPct?: number;
+  /** Sin reserva ni frenos (`sinFrenos`): se informa de la línea, pero nada se retrasa por ritmo. */ sinFreno?: boolean;
+}): Pacing {
+  const margenVigente = Math.min(o.margenPct ?? cfg.margenSeguridadPct, v.limitePct - 0.1);
   // El último día antes de la renovación (`sinMargen`) se libera el margen: se puede consumir lo reservado.
-  const margen = o.sinMargen ? 0 : Math.min(cfg.margenSeguridadPct, v.limitePct - 0.1);
+  const margen = o.sinMargen ? 0 : margenVigente;
   // El tope del agente es un techo duro: nunca se pasa, aunque el margen y la reserva dejaran más.
   const techo = Math.min(Math.max(0, v.limitePct - margen - o.reservaPct), o.topePct ?? Infinity);
   const presupuesto = Math.max(0, techo - o.usadoPct - (o.comprometidoPct ?? 0));
   // El gradiente se mide siempre contra el techo CON margen: el día de renovación (margen liberado) el freno no se relaja por ello.
-  const techoGradiente = Math.min(Math.max(0, v.limitePct - Math.min(cfg.margenSeguridadPct, v.limitePct - 0.1) - o.reservaPct), o.topePct ?? Infinity);
+  const techoGradiente = Math.min(Math.max(0, v.limitePct - margenVigente - o.reservaPct), o.topePct ?? Infinity);
   // Se mide con el uso PREVISTO al renovar (lo usado, lo comprometido y lo personal que falta): consumir pronto no deja sin hueco al uso
   // personal de los días que quedan.
   const gradiente = gradienteFreno(o.usadoPct + (o.comprometidoPct ?? 0) + (o.personalPrevistoPct ?? 0), techoGradiente, cfg.pacing.gradienteDesdePct ?? 0, cfg.pacing.gradienteExponente ?? 2);
@@ -300,13 +381,13 @@ export function pacing(cfg: ConfigDosificador, v: VentanaCfg, o: { usadoPct: num
   const total = tiempoPonderado(cfg.horario, inicio, o.reinicio);
   const pasado = tiempoPonderado(cfg.horario, inicio, clamp(o.ahora, inicio, o.reinicio));
   const f = clamp(total > 0 ? pasado / total : (o.ahora - inicio) / dur, 0, 1);
-  const linea = (v.limitePct - margen) * f;
+  const linea = lineaObjetivoPct(cfg, { inicio, reinicio: o.reinicio, ahora: o.ahora, finPct: v.limitePct - margen }) ?? (v.limitePct - margen) * f;
   const error = o.usadoPct - linea;
   const tasa = total > 0 ? (v.limitePct - margen) / total : null;
   // Gradiente: lejos del techo se tolera ir por delante de la línea hasta `adelantoMaxPct`; esa tolerancia se reduce a 0 al acercarse al
   // techo (freno 1). El controlador P y el modo trabajan con el error que excede lo tolerado.
   const tolerado = (1 - gradiente) * (cfg.pacing.adelantoMaxPct ?? 0);
-  const efectivo = error - tolerado;
+  const efectivo = o.sinFreno ? Math.min(0, error) : error - tolerado;
   const retraso = cfg.pacing.modo === 'lineal_p' && efectivo > 0 && tasa ? clamp(cfg.pacing.kp * (efectivo / tasa) * 60, 0, cfg.pacing.retrasoMaxMin) : 0;
   return { techoPct: techo, presupuestoPct: presupuesto, lineaPct: linea, errorPct: error, errorEfectivoPct: efectivo, tasaIdealPorHora: tasa, retrasoMin: retraso, sinFecha: false, fraccion: f, gradiente };
 }
@@ -344,8 +425,14 @@ interface Prep {
   agente: string; datos: EstadoDato; sem: VentanaCfg; ses: VentanaCfg | null;
   U: number | null; Us: number | null; R: number | null; Rs: number | null; sinFecha: boolean;
   reserva: number; pac: Pacing | null; modo: Modo; tasa: number | null; capacidad: number; escala: number; topeSesion: number | null;
-  /** Último día antes de la renovación semanal: se libera el margen y la ventana de 5 h deja de tener tope. */
+  /** Último día antes de la renovación semanal sin una regla que mande: se libera el margen y la ventana de 5 h deja de tener tope. */
   diaRenov: boolean;
+  /** Margen semanal que rige ahora (el general, el de la regla que se cumple, o 0 si se liberó) y el nombre de esa regla. */
+  margen: number; regla: string | null;
+  /** El mismo margen sin liberarlo el último día: con él se vuelve a mirar una tarea ya decidida antes de dejarla salir. */
+  margenVigente: number;
+  /** Reserva semanal y de 5 h a 0: se lanza hasta el límite del plan, sin retrasos por ritmo ni guardas de coste. */
+  sinFreno: boolean;
 }
 
 function reinicioDe(v: VentanaCfg, observado: number | null, ahora: number): { reinicio: number | null; pasado: boolean } {
@@ -373,15 +460,19 @@ function preparar(a: string, entrada: EntradaDosificador, cfg: ConfigDosificador
   const rs = ses ? reinicioDe(ses, vSes?.reinicio ?? null, ahora) : { reinicio: null, pasado: false };
   const R = r.reinicio, durSem = sem.duracionMin * MIN;
   const frac = R !== null ? clamp((R - ahora) / durSem, 0, 1) : 1;
-  const reserva = U === null ? 0 : Math.min(reservaPersonal(cfg, est.personal[a], frac, R !== null ? (R - ahora) / DIA : durSem / DIA), Math.max(0, sem.limitePct - cfg.margenSeguridadPct));
+  // Los márgenes vigentes: los de la primera regla que se cumple o, si ninguna, los generales.
+  const m = margenesEfectivos(cfg, { ahora, reinicio: R, usadoPct: U });
+  const sinFreno = sinFrenos(cfg, m);
+  const reserva = U === null ? 0 : Math.min(reservaPersonal(cfg, est.personal[a], frac, R !== null ? (R - ahora) / DIA : durSem / DIA), Math.max(0, sem.limitePct - m.semanalPct));
   // Reglas de la ventana semanal y la de 5 h: primero el semanal va hacia su objetivo (margen) al renovar. La ventana de 5 h solo tiene
-  // tope cuando el semanal ya llegó a su objetivo, y el último día antes de renovar se libera todo (margen y tope de 5 h).
-  const diaRenov = R !== null && R - ahora <= DIA;
+  // tope cuando el semanal ya llegó a su objetivo, y el último día antes de renovar se libera todo (margen y tope de 5 h), salvo que una
+  // regla de la persona diga qué reservar en ese momento.
+  const diaRenov = R !== null && R - ahora <= DIA && m.regla === null;
   // Sin dato semanal no se sabe si se llegó al objetivo: el tope de 5 h sigue vigente (fail-closed).
-  const semanalEnObjetivo = U === null || U >= sem.limitePct - cfg.margenSeguridadPct;
+  const semanalEnObjetivo = U === null || U >= sem.limitePct - m.semanalPct;
   // Uso personal previsto hasta el reinicio con el perfil aprendido (percentil de la reserva), aunque la reserva sea fija: solo pesa en el gradiente.
   const personalPrevisto = U === null ? 0 : reservaPersonal({ ...cfg, reserva: { ...cfg.reserva, modo: 'perfil' } }, est.personal[a], frac, R !== null ? (R - ahora) / DIA : durSem / DIA);
-  const pac = U === null ? null : pacing(cfg, sem, { usadoPct: U, reinicio: R, ahora, reservaPct: diaRenov ? 0 : reserva, comprometidoPct: inflight, topePct: cfg.planes[a]!.topePct ?? null, sinMargen: diaRenov, personalPrevistoPct: personalPrevisto });
+  const pac = U === null ? null : pacing(cfg, sem, { usadoPct: U, reinicio: R, ahora, reservaPct: diaRenov ? 0 : reserva, comprometidoPct: inflight, topePct: cfg.planes[a]!.topePct ?? null, margenPct: m.semanalPct, sinMargen: diaRenov, personalPrevistoPct: personalPrevisto, sinFreno });
   // Ritmo al que se repone el presupuesto: lo que queda, repartido en las horas útiles hasta el reinicio (o la ventana entera sin fecha).
   let tasa: number | null = null;
   if (pac) {
@@ -391,8 +482,8 @@ function preparar(a: string, entrada: EntradaDosificador, cfg: ConfigDosificador
   return {
     agente: a, datos, sem, ses, U, Us, R, Rs: rs.reinicio, sinFecha: R === null, reserva, pac, modo: est.modos[a]?.modo ?? 'normal', tasa,
     capacidad: cfg.pacing.maxRafagaPct, escala: ses?.escalaCoste ?? 1,
-    topeSesion: ses ? (diaRenov ? null : semanalEnObjetivo ? ses.limitePct - cfg.margen5hPct : null) : null,
-    diaRenov,
+    topeSesion: ses ? (diaRenov || sinFreno ? null : semanalEnObjetivo ? ses.limitePct - m.ventana5hPct : null) : null,
+    diaRenov, margen: diaRenov ? 0 : m.semanalPct, margenVigente: m.semanalPct, regla: m.regla, sinFreno,
   };
 }
 
@@ -447,7 +538,7 @@ export function decidir(entrada: EntradaDosificador, cfg: ConfigDosificador = CO
     const m = est.modos[a] ?? { modo: 'normal' as Modo, pendiente: 0, cambios: 0 };
     if (p.pac && (p.datos === 'ok' || cfg.modoSimulacion)) {
       const bloqueado = p.U! >= p.pac.techoPct;
-      const t = transicionModo(m.modo, m.pendiente, { bloqueado, error: cfg.pacing.modo === 'asap' ? 0 : p.pac.errorEfectivoPct ?? p.pac.errorPct, banda: cfg.pacing.bandaMuertaPct, ciclos: cfg.pacing.histeresisCiclos });
+      const t = p.sinFreno ? { modo: bloqueado ? 'bloqueado' as Modo : 'normal' as Modo, pendiente: 0 } : transicionModo(m.modo, m.pendiente, { bloqueado, error: cfg.pacing.modo === 'asap' ? 0 : p.pac.errorEfectivoPct ?? p.pac.errorPct, banda: cfg.pacing.bandaMuertaPct, ciclos: cfg.pacing.histeresisCiclos });
       est.modos[a] = { modo: t.modo, pendiente: t.pendiente, cambios: m.cambios + (t.modo !== m.modo ? 1 : 0) };
     } else est.modos[a] = m;
     p.modo = est.modos[a]!.modo;
@@ -506,16 +597,20 @@ export function decidir(entrada: EntradaDosificador, cfg: ConfigDosificador = CO
     if (p.Us !== null && p.topeSesion !== null && p.Us + p.escala * (infl + c) > p.topeSesion) {
       return no(`la ventana de 5 h (${pct1(p.Us)} % + ${pct1(p.escala * c)} %) pasaría de ${pct1(p.topeSesion)} %; espera al reinicio`, p.Rs !== null && p.Rs > ahora ? p.Rs : null);
     }
+    // Sin reserva se gasta la ventana entera, pero agotada no se lanza: el proveedor lo rechazaría.
+    if (p.sinFreno && p.Us !== null && p.ses && p.Us >= p.ses.limitePct) return no(`ventana de 5 h agotada (${pct1(p.Us)} %); espera al reinicio`, p.Rs !== null && p.Rs > ahora ? p.Rs : null);
     if (!p.pac || p.U === null) return { ok: true, eq, clase: claseDeTarea(t, a), costePct: c, peor: e.pGuarda, lanzarEn: null, motivo: `${motivo}; sin % semanal: solo rige la ventana de 5 h`, fichas: 0 };
     const tope = cfg.planes[a]!.topePct ?? null;
     if (p.U >= p.pac.techoPct) return no(`cuota semanal agotada para dosificar (${pct1(p.U)} % ≥ techo ${pct1(p.pac.techoPct)} %${tope !== null && p.pac.techoPct >= tope ? ', tope del agente' : ''}) hasta el reinicio`, p.R);
     const ritmoMax = cfg.planes[a]!.ritmoMaxPctHora ?? null, burn = ritmoMax === null ? null : burnDe(est.muestras[a] ?? [], ahora);
     if (ritmoMax !== null && burn !== null && burn > ritmoMax) return no(`ritmo: consumo de ${pct1(burn)} %/h por encima del máximo ${pct1(ritmoMax)} %/h`, ahora + 30 * MIN);
     if (!cfg.cola.backfill && sinCabida[a]) return no('cola estricta: la tarea anterior no cabe y no se salta');
+    // Sin reserva ni frenos: ni guarda, ni presupuesto estimado, ni ritmo. Solo un tope puesto a mano obliga a mirar si la tarea cabe.
+    if (p.sinFreno && (tope === null || tope >= p.sem.limitePct)) return { ok: true, eq, clase: claseDeTarea(t, a), costePct: c, peor: e.pGuarda, lanzarEn: null, motivo: `${motivo}; sin reserva: sale ya`, fichas: 0 };
     const libre = p.pac.techoPct - p.U - infl;
     // La guarda: aunque la tarea cueste lo peor que cabe esperar, la ventana no se come el margen de seguridad.
-    const guarda = p.sem.limitePct - (p.diaRenov ? 0 : cfg.margenSeguridadPct);
-    if (p.U + infl + e.pGuarda + p.reserva > guarda && c <= libre) { sinCabida[a] = true; return no(`guarda: en el peor caso (${pct1(e.pGuarda)} %) pasaría de ${pct1(guarda)} %`); }
+    const guarda = p.sem.limitePct - p.margen;
+    if (!p.sinFreno && p.U + infl + e.pGuarda + p.reserva > guarda && c <= libre) { sinCabida[a] = true; return no(`guarda: en el peor caso (${pct1(e.pGuarda)} %) pasaría de ${pct1(guarda)} %`); }
     if (c > libre) { sinCabida[a] = true; return no(`no cabe: p80 ${pct1(c)} % > presupuesto libre ${pct1(Math.max(0, libre))} % (techo ${pct1(p.pac.techoPct)} %, uso ${pct1(p.U)} %, en vuelo ${pct1(infl)} %)`); }
     // ritmo: solo se retrasa cuando se va por delante de la línea ideal (controlador P en modo frenado). Ir por detrás nunca retrasa;
     // el cubo de fichas ya no limita el ritmo (antes retenía tareas aunque la cuota estuviera holgada).
@@ -551,8 +646,9 @@ export function decidir(entrada: EntradaDosificador, cfg: ConfigDosificador = CO
       && (t.agente === 'auto' || t.agente === a);
     // Antes de dejar salir una tarea ya decidida se vuelve a mirar la guarda: durante la espera el uso pudo subir.
     const pa = a ? prep[a] : undefined;
-    const sigueSegura = !(sigue && l && pa?.U != null && (l.lanzarEn === null || l.lanzarEn <= ahora)
-      && pa.U + comprometido(a!) - l.costePct + l.peor + pa.reserva > pa.sem.limitePct - cfg.margenSeguridadPct);
+    // Sin reserva ni frenos, un retraso concedido antes ya no vale: se vuelve a decidir.
+    const sigueSegura = pa?.sinFreno ? l?.lanzarEn == null && !(pa.U !== null && pa.pac && pa.U >= pa.pac.techoPct) : !(sigue && l && pa?.U != null && (l.lanzarEn === null || l.lanzarEn <= ahora)
+      && pa.U + comprometido(a!) - l.costePct + l.peor + pa.reserva > pa.sem.limitePct - pa.margenVigente);
     if (l && a && sigue && sigueSegura) {
       asignadasAgente[a] = (asignadasAgente[a] ?? 0) + 1;
       asignadasEquipo[quien(l.equipo, a)] = (asignadasEquipo[quien(l.equipo, a)] ?? 0) + 1;
@@ -596,6 +692,7 @@ export function decidir(entrada: EntradaDosificador, cfg: ConfigDosificador = CO
       techoPct: p.pac?.techoPct ?? null, presupuestoPct: p.pac ? Math.max(0, p.pac.techoPct - (p.U ?? 0) - comprometido(a)) : null, comprometidoPct: comprometido(a), reservaPct: p.reserva,
       lineaPct: p.pac?.lineaPct ?? null, errorPct: p.pac?.errorPct ?? null, modo: m.modo, retrasoMin: p.pac?.retrasoMin ?? 0, tasaPorHora: p.tasa, burn, agotamiento: ag,
       circuitoHasta: circuitoAbierto(est, a, ahora), sinFecha: p.sinFecha, fichas: est.buckets[a]?.nivel ?? null,
+      sinFreno: p.sinFreno, regla: p.regla, margenPct: p.margen,
     };
   }
   const conDato = agentesCfg.filter((a) => entrada.agentes[a] !== undefined && agentes[a]!.usadoPct !== null);
