@@ -2236,7 +2236,7 @@
         "alumno": "ollama-qwen",
         "autorizado": false,
         "maximo_por_ejecucion": 3,
-        "skillforge": "C:\\Users\\tiand\\Desktop\\Workspace\\skills-package\\skillforge-lab",
+        "skillforge": "skills-package/skillforge-lab",
         "mejora_forjada": 5,
         "max_ayudas": 3,
         "penalizacion_ayuda": 0.1,
